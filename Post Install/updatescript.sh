@@ -146,6 +146,149 @@ update_portainer() {
     echo -e "\e[32mPortainer updated: ${current_id:7:12} -> ${new_id:7:12}\e[0m"
 }
 
+# Run docker compose for a project. Stacks created in Portainer keep their compose
+# file inside the portainer_data volume (/data/compose/N), which isn't readable by
+# a normal user on the host, so those run through a throwaway docker:cli container
+# that mounts the volume at /data - the same path Portainer itself uses.
+_compose() {
+    local cfg=$1 proj=$2
+    shift 2
+    if [[ $cfg == /data/* ]]; then
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v portainer_data:/data \
+            docker:cli compose -p "$proj" -f "$cfg" "$@"
+    else
+        docker compose -p "$proj" -f "$cfg" "$@"
+    fi
+}
+
+update_containers() {
+    echo -e "\e[32mChecking for container updates\e[0m"
+    if ! command -v docker &> /dev/null; then
+        echo "Docker is not installed, skipping container updates."
+        return
+    fi
+
+    # Portainer installed -> update its stacks; host docker compose -> update the
+    # other compose projects. Neither -> leave every container and image alone.
+    local have_portainer=false have_compose=false
+    [ -n "$(docker ps -a --filter "name=^portainer$" --format '{{.Names}}' 2>/dev/null)" ] && have_portainer=true
+    docker compose version &> /dev/null && have_compose=true
+    if ! $have_portainer && ! $have_compose; then
+        echo "Neither Portainer nor docker compose is installed, skipping container updates."
+        return
+    fi
+    $have_portainer && echo "Portainer found: updating Portainer stacks."
+    $have_compose && echo "docker compose found: updating compose projects."
+
+    local pvol="/var/lib/docker/volumes/portainer_data/_data"
+    local -A cname=() cref=() ccur=() cproj=() ccfg=() csvc=()
+    local -A newid=() built=()
+    local -a skipped=() updated=()
+    local id name ref cur proj cfg svc key
+
+    # Pass 1: gather running containers and work out their compose files
+    for id in $(docker ps -q); do
+        IFS='|' read -r name ref cur proj cfg svc < <(docker inspect "$id" --format \
+            '{{.Name}}|{{.Config.Image}}|{{.Image}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}')
+        name=${name#/}
+        [ "$name" = "portainer" ] && continue   # handled by update_portainer
+        if [ -z "$proj" ]; then
+            skipped+=("$name (not started with docker compose)")
+            continue
+        fi
+
+        cfg=${cfg%%,*}
+        cfg=${cfg/#$pvol//data}
+        # Started from stdin ("-"): find its Portainer stack by container_name
+        if { [ -z "$cfg" ] || [ "$cfg" = "-" ]; } && $have_portainer; then
+            cfg=$(docker run --rm -v portainer_data:/data:ro alpine sh -c \
+                "grep -lE '^[[:space:]]*container_name:[[:space:]]*[\"'\'']?$name[\"'\'']?[[:space:]]*\$' /data/compose/*/docker-compose.yml 2>/dev/null")
+            if [ "$(printf '%s\n' "$cfg" | grep -c .)" -ne 1 ]; then
+                skipped+=("$name (compose file not found)")
+                continue
+            fi
+        fi
+        if [ -z "$cfg" ] || [ "$cfg" = "-" ]; then
+            skipped+=("$name (compose file not found)")
+            continue
+        elif [[ $cfg == /data/* ]]; then
+            if ! $have_portainer; then
+                skipped+=("$name (Portainer stack, but Portainer isn't installed)")
+                continue
+            fi
+            if ! docker run --rm -v portainer_data:/data:ro alpine test -f "$cfg"; then
+                skipped+=("$name (missing $cfg)")
+                continue
+            fi
+        elif ! $have_compose; then
+            skipped+=("$name (compose project, but docker compose isn't installed)")
+            continue
+        elif [ ! -r "$cfg" ]; then
+            skipped+=("$name (missing $cfg)")
+            continue
+        fi
+
+        cname[$id]=$name; cref[$id]=$ref; ccur[$id]=$cur
+        cproj[$id]=$proj; ccfg[$id]=$cfg; csvc[$id]=$svc
+    done
+
+    # Pass 2: pull each image once; locally built images get rebuilt instead
+    for id in "${!cref[@]}"; do
+        ref=${cref[$id]}
+        [ -n "${newid[$ref]+x}" ] && continue
+        if [[ $ref =~ ^(sha256:)?[0-9a-f]{12,64}$ ]]; then
+            newid[$ref]=""
+            continue
+        fi
+        echo "Pulling $ref..."
+        if docker pull -q "$ref" > /dev/null 2>&1; then
+            newid[$ref]=$(docker image inspect "$ref" --format '{{.Id}}')
+        else
+            key="${cproj[$id]}|${ccfg[$id]}"
+            if [ -z "${built[$key]+x}" ]; then
+                echo "No registry image for $ref, rebuilding ${cproj[$id]}..."
+                _compose "${ccfg[$id]}" "${cproj[$id]}" build --pull -q
+                built[$key]=1
+            fi
+            newid[$ref]=$(docker image inspect "$ref" --format '{{.Id}}' 2>/dev/null)
+        fi
+    done
+
+    # Pass 3: recreate only the containers whose image changed, per project
+    local -A todo=()
+    for id in "${!cref[@]}"; do
+        ref=${cref[$id]}
+        if [ -n "${newid[$ref]}" ] && [ "${newid[$ref]}" != "${ccur[$id]}" ]; then
+            key="${cproj[$id]}|${ccfg[$id]}"
+            todo[$key]+="${csvc[$id]} "
+            updated+=("${cname[$id]}: ${ccur[$id]:7:12} -> ${newid[$ref]:7:12}")
+        fi
+    done
+
+    if [ ${#todo[@]} -gt 0 ]; then
+        docker pull -q docker:cli > /dev/null 2>&1
+        for key in "${!todo[@]}"; do
+            proj=${key%%|*}
+            cfg=${key#*|}
+            echo -e "\e[32mRecreating $proj: ${todo[$key]}\e[0m"
+            # shellcheck disable=SC2086
+            _compose "$cfg" "$proj" up -d --no-deps ${todo[$key]}
+        done
+        docker image prune -f > /dev/null
+    fi
+
+    if [ ${#updated[@]} -gt 0 ]; then
+        echo -e "\e[32mUpdated containers:\e[0m"
+        printf '  %s\n' "${updated[@]}"
+    else
+        echo "All containers are up to date."
+    fi
+    if [ ${#skipped[@]} -gt 0 ]; then
+        echo -e "\e[33mSkipped (update these by hand):\e[0m"
+        printf '  %s\n' "${skipped[@]}"
+    fi
+}
+
 # If no options are specified, run all functions
 
 function run_all_tasks {
@@ -155,6 +298,7 @@ function run_all_tasks {
         update_pihole
     fi
     update_portainer
+    update_containers
     update_githubRepositories
     update_remoteHosts
 }
@@ -176,6 +320,10 @@ for option in "$@"; do
         --portainer)
             echo "Running Portainer update."
             update_portainer
+            ;;
+        --containers)
+            echo "Running container updates."
+            update_containers
             ;;
         *)
             echo "Unknown option: $option"
