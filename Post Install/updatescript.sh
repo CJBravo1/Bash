@@ -18,6 +18,9 @@ function update_system {
         sudo apt autoremove -y
     fi
 
+    # Wait for any kernel module compile (akmods/dkms) started by a kernel update
+    wait_for_kernel_update_completion
+
     #Flatpak Updates
     if command -v flatpak &> /dev/null; then
         echo "flatpak is installed, running updates..."
@@ -25,20 +28,78 @@ function update_system {
     fi
 }
 
-function wait_for_kernel_update_completion {
-    # Ensure package manager/kernel install work is complete before reboot/poweroff
-    while pgrep -x dnf >/dev/null || \
-          pgrep -x apt >/dev/null || \
-          pgrep -x apt-get >/dev/null || \
-          pgrep -x dpkg >/dev/null || \
-          pgrep -x rpm >/dev/null || \
-          pgrep -x dracut >/dev/null || \
-          pgrep -x mkinitcpio >/dev/null || \
-          pgrep -x update-initramfs >/dev/null || \
-          pgrep -f "grub2-mkconfig|update-grub|grub-mkconfig" >/dev/null; do
-        echo "Kernel/package update still in progress. Waiting before reboot/poweroff..."
-        sleep 5
+# Names of processes that mean a package/kernel update is still running.
+# On Fedora the kernel RPM's posttrans hook starts akmods with nohup in the
+# background, so dnf exits while NVIDIA (or other) kernel modules are still
+# being compiled for the new kernel. Rebooting then leaves the new kernel
+# without its modules (no graphics driver after boot).
+kernel_update_procs=(dnf dnf5 dnf-3 yum rpm apt apt-get dpkg unattended-upgr
+                     akmods akmodsbuild dkms kernel-install dracut depmod
+                     mkinitcpio update-initramf mkinitramfs)  # names cut to 15 chars, as pgrep -x sees them
+
+function kernel_update_running {
+    local proc
+    for proc in "${kernel_update_procs[@]}"; do
+        pgrep -x "$proc" > /dev/null && { echo "$proc"; return 0; }
     done
+    pgrep -f "grub2-mkconfig|grub-mkconfig|update-grub" > /dev/null && { echo "grub-mkconfig"; return 0; }
+    # akmods.service compiles modules at boot / on demand
+    if command -v systemctl &> /dev/null; then
+        local state
+        state=$(systemctl is-active akmods.service 2> /dev/null)
+        [ "$state" = "activating" ] && { echo "akmods.service"; return 0; }
+    fi
+    return 1
+}
+
+# Wait until no kernel compile / package update is running.
+# Returns 1 if it is still running after the timeout (default 60 minutes).
+function wait_for_kernel_update_completion {
+    local timeout=${1:-3600} waited=0 busy
+    # Give a just-forked background job (akmods from the kernel posttrans) a moment to start
+    sleep 3
+    while busy=$(kernel_update_running); do
+        if [ "$waited" -ge "$timeout" ]; then
+            echo -e "\e[31m$busy is still running after $((timeout / 60)) minutes.\e[0m"
+            return 1
+        fi
+        if [ $((waited % 30)) -eq 0 ]; then
+            echo -e "\e[33mKernel/package update still in progress ($busy). Waiting... ($((waited / 60))m elapsed)\e[0m"
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
+    [ "$waited" -gt 0 ] && echo -e "\e[32mKernel/package update finished.\e[0m"
+    return 0
+}
+
+# True when the script was started over SSH (directly, or from wonder's update_remoteHosts)
+function launched_over_ssh {
+    [ -n "$SSH_CONNECTION" ] || [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ]
+}
+
+# Reboot or power off once all updates and kernel module builds have finished.
+# $1 = reboot | poweroff
+function shutdown_system {
+    local action=$1 gnome_flag
+    [ "$action" = "reboot" ] && gnome_flag="--reboot" || gnome_flag="--power-off"
+
+    echo "Checking for running kernel/package updates before $action..."
+    if ! wait_for_kernel_update_completion; then
+        echo -e "\e[31mNot running $action: a kernel/package update is still running. Run it by hand once it finishes.\e[0m"
+        return 1
+    fi
+
+    # Only use the desktop's logout dialog from a local graphical session.
+    # Over SSH there's no session bus/display, so go straight to sudo.
+    if ! launched_over_ssh && { [ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ]; } && \
+       command -v gnome-session-quit &> /dev/null; then
+        gnome-session-quit "$gnome_flag" && return 0
+        echo "gnome-session-quit failed, falling back to sudo $action."
+    elif launched_over_ssh; then
+        echo "Launched over SSH, skipping the desktop $action dialog."
+    fi
+    sudo "$action"
 }
 
 function update_githubRepositories {
@@ -104,9 +165,20 @@ function update_remoteHosts {
     done
 }
 
+# True when docker is installed and its daemon is running (and reachable by this user)
+function docker_running {
+    command -v docker &> /dev/null || return 1
+    if command -v systemctl &> /dev/null && systemctl list-unit-files docker.service &> /dev/null && \
+       ! systemctl is-active --quiet docker.service; then
+        return 1
+    fi
+    docker info &> /dev/null
+}
+
 update_pihole() {
     echo -e "\e[32mUpdating Pi-hole\e[0m"
-    pihole_container=$(docker ps --filter "ancestor=pihole/pihole" --format "{{.Names}}" 2>/dev/null | head -n1)
+    pihole_container=""
+    docker_running && pihole_container=$(docker ps --filter "ancestor=pihole/pihole" --format "{{.Names}}" 2>/dev/null | head -n1)
     if [ -n "$pihole_container" ]; then
         echo "Pi-hole container '$pihole_container' is running, updating gravity..."
         docker exec "$pihole_container" pihole -g
@@ -120,6 +192,10 @@ update_pihole() {
 
 update_portainer() {
     echo -e "\e[32mChecking for Portainer update\e[0m"
+    if command -v docker &> /dev/null && ! docker_running; then
+        echo "Docker service is not started, skipping Portainer update."
+        return
+    fi
     if ! command -v docker &> /dev/null || [ -z "$(docker ps -a --filter "name=^portainer$" --format "{{.Names}}" 2>/dev/null)" ]; then
         echo "Portainer is not installed, skipping update."
         return
@@ -165,6 +241,10 @@ update_containers() {
     echo -e "\e[32mChecking for container updates\e[0m"
     if ! command -v docker &> /dev/null; then
         echo "Docker is not installed, skipping container updates."
+        return
+    fi
+    if ! docker_running; then
+        echo "Docker service is not started, skipping container updates."
         return
     fi
 
@@ -293,7 +373,7 @@ update_containers() {
 
 function run_all_tasks {
     update_system
-    if [ -n "$(docker ps --filter "ancestor=pihole/pihole" --format "{{.Names}}" 2>/dev/null)" ] || \
+    if { docker_running && [ -n "$(docker ps --filter "ancestor=pihole/pihole" --format "{{.Names}}" 2>/dev/null)" ]; } || \
        command -v pihole &> /dev/null || type pihole &> /dev/null; then
         update_pihole
     fi
@@ -303,6 +383,7 @@ function run_all_tasks {
     update_remoteHosts
 }
 
+task_selected=false
 for option in "$@"; do
     case $option in
         --poweroff)
@@ -316,14 +397,17 @@ for option in "$@"; do
         --update)
             echo "Running system update."
             update_system
+            task_selected=true
             ;;
         --portainer)
             echo "Running Portainer update."
             update_portainer
+            task_selected=true
             ;;
         --containers)
             echo "Running container updates."
             update_containers
+            task_selected=true
             ;;
         *)
             echo "Unknown option: $option"
@@ -331,30 +415,18 @@ for option in "$@"; do
     esac
 done
 
-if [[ -z "$1" ]]; then
-    echo "No options specified. Running all functions."
+# Run every task when no task option was given (no options at all, or only
+# --reboot/--poweroff). Runs once even if both --reboot and --poweroff are set.
+if [ "$task_selected" = false ]; then
+    [ -z "$1" ] && echo "No options specified. Running all functions."
     run_all_tasks
 fi
 
 if [ "$reboot" = true ]; then
+    [ "$poweroff" = true ] && echo "Both --reboot and --poweroff given; rebooting."
     echo "Rebooting after updates and syncs."
-    run_all_tasks
-    wait_for_kernel_update_completion
-    
-    if command -v gnome-session-quit &> /dev/null; then
-        gnome-session-quit --reboot
-    else
-        sudo reboot
-    fi
-fi
-
-if [ "$poweroff" = true ]; then
+    shutdown_system reboot
+elif [ "$poweroff" = true ]; then
     echo "Powering off after updates and syncs."
-    run_all_tasks
-    wait_for_kernel_update_completion
-    if command -v gnome-session-quit &> /dev/null; then
-        gnome-session-quit --power-off
-    else
-    sudo poweroff
-fi
+    shutdown_system poweroff
 fi
