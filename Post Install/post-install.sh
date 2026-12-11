@@ -93,6 +93,10 @@ gnome_check() {
     fi
 }
 
+kde_check() {
+    # plasmashell is present whenever KDE Plasma is installed
+    command -v plasmashell >/dev/null 2>&1
+}
 
 
 ####Installation Functions####
@@ -518,6 +522,98 @@ customize_gnome() {
 
 }
 
+# Write a value to KWin's config
+kwin_config() {
+    kwriteconfig6 --file kwinrc "$@"
+}
+
+# Make KDE Plasma 6 behave like GNOME + Dash to Dock.
+# Replaces all existing panels with a top bar and a bottom dock.
+customize_kde() {
+    local desktops=4              # fixed number of virtual desktops
+    local minimal_titlebar=false  # true = close button only
+    local chrome="google-chrome.desktop"
+    [ -e /run/ostree-booted ] && chrome="com.google.Chrome.desktop"   # Flatpak there
+    local pinned=("$chrome" "org.kde.dolphin.desktop" "org.kde.konsole.desktop" "systemsettings.desktop")
+    local launchers="" app js
+
+    log_message "Customizing KDE Plasma settings"
+    if ! command -v kwriteconfig6 >/dev/null 2>&1 || ! command -v gdbus >/dev/null 2>&1; then
+        log_message "ERROR: kwriteconfig6 or gdbus not found, skipping KDE customization"
+        return 1
+    fi
+
+    # Virtual desktops in one row
+    kwin_config --group Desktops --key Number "$desktops"
+    kwin_config --group Desktops --key Rows 1
+
+    # Overview effect, opened by tapping Super
+    kwin_config --group Plugins --key overviewEnabled true
+    kwin_config --group ModifierOnlyShortcuts --key Meta \
+        "org.kde.kglobalaccel,/component/kwin,org.kde.kglobalaccel.Component,invokeShortcut,Overview"
+
+    # Magic Lamp minimize effect (replaces Squash)
+    kwin_config --group Plugins --key magiclampEnabled true
+    kwin_config --group Plugins --key squashEnabled false
+
+    # Center new windows
+    kwin_config --group Windows --key Placement Centered
+
+    # Titlebar buttons
+    if $minimal_titlebar; then
+        kwin_config --group org.kde.kdecoration2 --key ButtonsOnLeft ""
+        kwin_config --group org.kde.kdecoration2 --key ButtonsOnRight "X"
+    else
+        kwin_config --group org.kde.kdecoration2 --key ButtonsOnRight "IAX"
+    fi
+
+    gdbus call --session --dest org.kde.KWin --object-path /KWin \
+        --method org.kde.KWin.reconfigure >/dev/null \
+        || log_message "ERROR: could not reload KWin"
+
+    # Build the launcher list for the dock
+    for app in "${pinned[@]}"; do
+        launchers+="\"applications:$app\","
+    done
+    launchers="[${launchers%,}]"
+
+    js=$(cat <<EOF
+panels().forEach(function (old) { old.remove(); });
+var p = new Panel();
+p.location = "bottom";
+p.height = 52;
+p.alignment = "center";
+p.lengthMode = "fit";
+p.floating = true;
+p.hiding = "dodgewindows";
+p.addWidget("org.kde.plasma.kickoff");      // Application Launcher (start menu)
+var t = p.addWidget("org.kde.plasma.icontasks");
+t.currentConfigGroup = ["General"];
+t.writeConfig("launchers", $launchers);
+
+var top = new Panel();
+top.location = "top";
+top.height = 28;
+top.addWidget("org.kde.plasma.appmenu");        // Global Menu
+top.addWidget("org.kde.plasma.panelspacer");
+top.addWidget("org.kde.plasma.digitalclock");
+top.addWidget("org.kde.plasma.panelspacer");
+top.addWidget("org.kde.plasma.systemtray");
+var u = top.addWidget("org.kde.plasma.userswitcher");   // username, far right
+u.currentConfigGroup = ["General"];
+u.writeConfig("showName", true);
+u.writeConfig("showFace", false);
+EOF
+)
+    if ! gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
+        --method org.kde.PlasmaShell.evaluateScript "$js"; then
+        log_message "ERROR: could not create the KDE panels"
+        return 1
+    fi
+
+    echo_green "KDE customized. Log out and back in to apply the desktop count and shortcuts."
+}
+
 
 
 ####OS Specific Functions####
@@ -936,6 +1032,13 @@ if $WINDOW_MANAGER; then
     # Customize GNOME if it's the window manager
     if [[ "$XDG_CURRENT_DESKTOP" == *"GNOME"* ]]; then
         customize_gnome
+    fi
+    # Offer the KDE customization if KDE Plasma is installed
+    if kde_check; then
+        read -p "Do you want to customize KDE? This replaces all existing panels. (y/n): " customize_kde_answer
+        if [ "$customize_kde_answer" = "y" ]; then
+            customize_kde
+        fi
     fi
 fi
 
