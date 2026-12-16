@@ -65,7 +65,7 @@ daemonReload()
 ###YouTube -> OneDrive###
 # Download with yt-dlp, then upload to OneDrive with rclone.
 #   yt-onedrive [--mp3] [-d <OneDrive folder>] <url> [url...]
-# Video is recoded to mp4 and goes to Videos/YouTube; --mp3 extracts audio to Music/YouTube.
+# Video is remuxed to mp4 (no re-encoding) and goes to Videos/YouTube; --mp3 extracts audio to Music/YouTube.
 yt-onedrive() {
 	local red="\e[31m" green="\e[32m" nc="\e[0m"
 	local format="mp4" dest="" missing=0 cmd remote tmpdir rc=0
@@ -119,7 +119,7 @@ yt-onedrive() {
 		yt-dlp -x --audio-format mp3 --audio-quality 0 --embed-metadata --embed-thumbnail \
 			-o "$tmpdir/%(title)s.%(ext)s" "${urls[@]}" || rc=1
 	else
-		yt-dlp -f "bv*+ba/b" --recode-video mp4 --embed-metadata \
+		yt-dlp -f "bv*+ba/b" --remux-video mp4 --embed-metadata \
 			-o "$tmpdir/%(title)s.%(ext)s" "${urls[@]}" || rc=1
 	fi
 
